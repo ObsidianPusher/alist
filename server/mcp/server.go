@@ -385,7 +385,7 @@ func newRuntime(config conf.MCPConfig) (*runtimeState, error) {
 			} else {
 				err = svc.Move(ctx, in.Path, in.To, expected)
 			}
-			revision = "moved"
+			revision = expected
 		default:
 			err = fmt.Errorf("invalid edit kind %q: expected create, update, replace, append, insert_after, section_update, patch, delete, or move", in.Kind)
 		}

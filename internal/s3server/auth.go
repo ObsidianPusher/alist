@@ -255,11 +255,21 @@ func buildExpectedSignature(r *http.Request, cfg *Config, info s3AuthInfo, paylo
 }
 
 func payloadHashCandidates(r *http.Request, body io.ReadSeeker, info s3AuthInfo) ([]string, error) {
-	if headerHash := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256")); headerHash != "" {
-		return []string{headerHash}, nil
+	declaredHash := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
+	if declaredHash == "" {
+		declaredHash = strings.TrimSpace(r.URL.Query().Get("X-Amz-Content-Sha256"))
 	}
-	if queryHash := strings.TrimSpace(r.URL.Query().Get("X-Amz-Content-Sha256")); queryHash != "" {
-		return []string{queryHash}, nil
+	if declaredHash != "" {
+		if declaredHash != "UNSIGNED-PAYLOAD" {
+			actualHash, err := sha256HexFromSeeker(body)
+			if err != nil {
+				return nil, err
+			}
+			if declaredHash != actualHash {
+				return nil, fmt.Errorf("payload SHA256 mismatch or unsupported payload encoding")
+			}
+		}
+		return []string{declaredHash}, nil
 	}
 	if info.IsPresign {
 		if body != nil {

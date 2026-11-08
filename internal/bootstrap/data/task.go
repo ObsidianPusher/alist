@@ -30,6 +30,7 @@ func InitialTasks() []model.TaskItem {
 		{Key: "download", PersistData: "[]"},
 		{Key: "transfer", PersistData: "[]"},
 		{Key: "local_browser_extract", PersistData: "[]"},
+		{Key: "local_browser_compress", PersistData: "[]"},
 	}
 	return initialTaskItems
 }

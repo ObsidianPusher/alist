@@ -1,12 +1,15 @@
 package bootstrap
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/alist-org/alist/v3/internal/conf"
+	"github.com/alist-org/alist/v3/internal/db"
+	"github.com/alist-org/alist/v3/internal/model"
 	"github.com/alist-org/alist/v3/internal/setting"
 	"github.com/alist-org/alist/v3/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -41,7 +44,7 @@ func getTempFileCleanupRetention() time.Duration {
 	return time.Duration(retentionHours) * time.Hour
 }
 
-func cleanupAListTempFiles(dir string, retention time.Duration, force bool) {
+func cleanupAListTempFiles(dir string, retention time.Duration, force bool, protected map[string]bool) {
 	if dir == "" {
 		return
 	}
@@ -54,6 +57,10 @@ func cleanupAListTempFiles(dir string, retention time.Duration, force bool) {
 	for _, entry := range entries {
 		name := entry.Name()
 		if !isAListTempFile(name) {
+			continue
+		}
+		candidate, err := filepath.Abs(filepath.Join(dir, name))
+		if err != nil || protected[candidate] {
 			continue
 		}
 		info, err := entry.Info()
@@ -75,23 +82,64 @@ func cleanupAListTempFiles(dir string, retention time.Duration, force bool) {
 	}
 }
 
+// Persisted upload payloads must survive cleanup until task recovery opens them.
+// Fail closed if snapshots cannot be read: deleting an unknown payload is irreversible.
+func cleanupTempFilesPreservingUploads(dir string, retention time.Duration, force bool) {
+	database := db.GetDb()
+	if database == nil {
+		return
+	}
+	var snapshots []model.TaskItem
+	if err := database.Where(map[string]any{"key": []string{"upload", "baidu_upload"}}).Find(&snapshots).Error; err != nil {
+		log.Warnf("skip temp cleanup: failed read upload snapshots: %v", err)
+		return
+	}
+	protected := make(map[string]bool)
+	for _, snapshot := range snapshots {
+		var uploads []struct {
+			TempFilePath string `json:"temp_file_path"`
+		}
+		if err := json.Unmarshal([]byte(snapshot.PersistData), &uploads); err != nil {
+			log.Warnf("skip temp cleanup: invalid %s snapshot: %v", snapshot.Key, err)
+			return
+		}
+		for _, upload := range uploads {
+			if upload.TempFilePath == "" {
+				continue
+			}
+			file, err := filepath.Abs(upload.TempFilePath)
+			if err != nil {
+				log.Warnf("skip temp cleanup: invalid upload path: %v", err)
+				return
+			}
+			for parent := file; ; parent = filepath.Dir(parent) {
+				protected[parent] = true
+				if filepath.Dir(parent) == parent {
+					break
+				}
+			}
+		}
+	}
+	cleanupAListTempFiles(dir, retention, force, protected)
+}
+
 func CleanTempDir() {
 	if conf.Conf == nil {
 		return
 	}
-	cleanupAListTempFiles(conf.Conf.TempDir, 0, true)
+	cleanupTempFilesPreservingUploads(conf.Conf.TempDir, 0, true)
 }
 
 func InitTempCleanup() {
 	if conf.Conf == nil {
 		return
 	}
-	cleanupAListTempFiles(conf.Conf.TempDir, 0, true)
+	cleanupTempFilesPreservingUploads(conf.Conf.TempDir, 0, true)
 	utils.GoSafe("temp-file-cleanup", func() {
 		ticker := time.NewTicker(tempCleanupScanInterval)
 		defer ticker.Stop()
 		for range ticker.C {
-			cleanupAListTempFiles(conf.Conf.TempDir, getTempFileCleanupRetention(), false)
+			cleanupTempFilesPreservingUploads(conf.Conf.TempDir, getTempFileCleanupRetention(), false)
 		}
 	})
 }

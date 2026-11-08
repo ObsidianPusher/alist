@@ -320,6 +320,10 @@ func LocalBrowserCompress(c *gin.Context) {
 	if archiveName == "" {
 		archiveName = fmt.Sprintf("archive-%s.zip", time.Now().Format("20060102-150405"))
 	}
+	if archiveName == "." || archiveName == ".." || strings.ContainsAny(archiveName, "/\\:\x00") || filepath.IsAbs(archiveName) {
+		common.ErrorStrResp(c, "archive_name must be a file name without path components", 400)
+		return
+	}
 	if !strings.HasSuffix(strings.ToLower(archiveName), ".zip") {
 		archiveName += ".zip"
 	}
@@ -341,7 +345,7 @@ func LocalBrowserCompress(c *gin.Context) {
 		if name == "" {
 			continue
 		}
-		srcPath := stdpath.Join(dirPath, name)
+		srcPath := stdpath.Join(req.Dir, name)
 		srcFullPath, srcStorage, err := resolveLocalBrowserPath(user, srcPath)
 		if err != nil {
 			common.ErrorResp(c, err, 400)

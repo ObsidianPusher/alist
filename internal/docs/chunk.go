@@ -28,6 +28,8 @@ func ChunkMarkdown(content string, maxChars int) []Chunk {
 	offset := 0
 	section := ""
 	var paragraph []string
+	var fence byte
+	fenceSize := 0
 	paragraphStart := 0
 	flush := func() {
 		text := strings.TrimSpace(strings.Join(paragraph, "\n"))
@@ -44,7 +46,22 @@ func ChunkMarkdown(content string, maxChars int) []Chunk {
 	}
 	for _, line := range strings.SplitAfter(content, "\n") {
 		raw := strings.TrimSuffix(line, "\n")
-		level := headingLevel(raw)
+		trimmed := strings.TrimLeft(raw, " ")
+		if len(raw)-len(trimmed) <= 3 && len(trimmed) > 0 && (trimmed[0] == '`' || trimmed[0] == '~') {
+			size := 1
+			for size < len(trimmed) && trimmed[size] == trimmed[0] {
+				size++
+			}
+			if fence == 0 && size >= 3 && (trimmed[0] != '`' || !strings.Contains(trimmed[size:], "`")) {
+				fence, fenceSize = trimmed[0], size
+			} else if fence == trimmed[0] && size >= fenceSize && strings.TrimSpace(trimmed[size:]) == "" {
+				fence, fenceSize = 0, 0
+			}
+		}
+		level := 0
+		if fence == 0 {
+			level = headingLevel(raw)
+		}
 		if level > 0 {
 			flush()
 			title := strings.TrimSpace(raw[level:])

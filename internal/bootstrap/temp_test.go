@@ -31,7 +31,7 @@ func TestCleanupAListTempFilesForce(t *testing.T) {
 	}
 	writeTempTestFile(t, filepath.Join(dir, "thumbs"), "cache.jpg", now)
 
-	cleanupAListTempFiles(dir, 24*time.Hour, true)
+	cleanupAListTempFiles(dir, 24*time.Hour, true, nil)
 
 	for _, name := range []string{"file-1", "thumb-video-1", "thumb-video-seg-1"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
@@ -58,7 +58,7 @@ func TestCleanupAListTempFilesByRetention(t *testing.T) {
 	}
 	writeTempTestFile(t, filepath.Join(dir, "thumbs"), "cache.jpg", oldTime)
 
-	cleanupAListTempFiles(dir, 24*time.Hour, false)
+	cleanupAListTempFiles(dir, 24*time.Hour, false, nil)
 
 	if _, err := os.Stat(filepath.Join(dir, "file-old")); !os.IsNotExist(err) {
 		t.Fatalf("expected file-old removed, err=%v", err)

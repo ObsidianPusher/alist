@@ -26,9 +26,12 @@ func setupListService(t *testing.T) *Service {
 	t.Helper()
 	conf.Conf = conf.DefaultConfig()
 	conf.Conf.Database.Type = "sqlite3"
-	database, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{})
+	database, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "docs.db")), &gorm.Config{})
 	require.NoError(t, err)
 	db.Init(database)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "guides"), 0o755))

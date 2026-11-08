@@ -511,7 +511,7 @@ func (h *handler) serveUploadPart(w http.ResponseWriter, r *http.Request, cfg *C
 	uploadID := r.URL.Query().Get("uploadId")
 	partNumber, _ := strconv.Atoi(r.URL.Query().Get("partNumber"))
 	upload, ok := getMultipartUpload(uploadID)
-	if !ok {
+	if !ok || upload.Bucket != bucket || upload.Key != key {
 		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "upload not found")
 		return
 	}
@@ -523,14 +523,12 @@ func (h *handler) serveUploadPart(w http.ResponseWriter, r *http.Request, cfg *C
 	w.Header().Set("ETag", part.ETag)
 	w.WriteHeader(http.StatusOK)
 	_ = cfg
-	_ = bucket
-	_ = key
 }
 
 func (h *handler) serveCompleteMultipartUpload(w http.ResponseWriter, r *http.Request, cfg *Config, bucket, key string, body io.ReadSeeker) {
 	uploadID := r.URL.Query().Get("uploadId")
 	upload, ok := getMultipartUpload(uploadID)
-	if !ok {
+	if !ok || upload.Bucket != bucket || upload.Key != key {
 		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "upload not found")
 		return
 	}

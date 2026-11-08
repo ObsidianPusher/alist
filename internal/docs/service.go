@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -471,13 +473,40 @@ func (s *Service) Patch(ctx context.Context, p, patch, expected string) (string,
 	return s.Update(ctx, p, next, &expected)
 }
 
+var insertionHunk = regexp.MustCompile(`^@@ -[0-9]+,0 \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$`)
+var numberedHunk = regexp.MustCompile(`^@@ -[0-9]+(?:,[0-9]+)? \+[0-9]+(?:,[0-9]+)? @@(?: .*)?$`)
+
 func applyUnifiedPatch(content, patch string) (string, error) {
 	var oldLines, newLines []string
+	insertLine, insertCount := -1, -1
+	numbered := false
 	apply := func() error {
 		if len(oldLines) == 0 {
+			if len(newLines) == 0 && insertCount <= 0 {
+				return nil
+			}
+			if insertLine < 0 || len(newLines) != insertCount {
+				return fmt.Errorf("insertion-only patch requires a numbered hunk with matching line count")
+			}
+			lines := strings.SplitAfter(content, "\n")
+			if lines[len(lines)-1] == "" {
+				lines = lines[:len(lines)-1]
+			}
+			if insertLine > len(lines) {
+				return fmt.Errorf("patch insertion line is outside the document")
+			}
+			before := strings.Join(lines[:insertLine], "")
+			if before != "" && !strings.HasSuffix(before, "\n") {
+				return fmt.Errorf("patch insertion after an unterminated line requires context")
+			}
+			content = before + strings.Join(newLines, "\n") + "\n" + strings.Join(lines[insertLine:], "")
+			oldLines, newLines = nil, nil
 			return nil
 		}
 		old, next := strings.Join(oldLines, "\n"), strings.Join(newLines, "\n")
+		if numbered && len(newLines) == 0 && strings.Contains(content, old+"\n") {
+			old += "\n"
+		}
 		if strings.Count(content, old) != 1 {
 			return fmt.Errorf("patch hunk must match exactly once")
 		}
@@ -489,6 +518,21 @@ func applyUnifiedPatch(content, patch string) (string, error) {
 		if strings.HasPrefix(line, "@@") {
 			if err := apply(); err != nil {
 				return "", err
+			}
+			insertLine, insertCount = -1, -1
+			numbered = numberedHunk.MatchString(line)
+			if match := insertionHunk.FindStringSubmatch(line); match != nil {
+				number, err := strconv.Atoi(match[1])
+				if err != nil || number < 1 {
+					return "", fmt.Errorf("invalid patch insertion line")
+				}
+				insertLine, insertCount = number-1, 1
+				if match[2] != "" {
+					insertCount, err = strconv.Atoi(match[2])
+					if err != nil {
+						return "", fmt.Errorf("invalid patch insertion count")
+					}
+				}
 			}
 			continue
 		}
@@ -540,11 +584,29 @@ func (s *Service) Move(ctx context.Context, from, to, expected string) error {
 	if err != nil {
 		return err
 	}
-	if err = fs.Move(ctx, src, path.Dir(dst)); err != nil {
-		return err
+	if src == dst {
+		return nil
 	}
-	if path.Base(src) != path.Base(dst) {
-		if err = fs.Rename(ctx, path.Join(path.Dir(dst), path.Base(src)), path.Base(dst)); err != nil {
+	intermediate := path.Join(path.Dir(dst), path.Base(src))
+	checks := []string{dst}
+	if intermediate != src && intermediate != dst {
+		checks = append(checks, intermediate)
+	}
+	for _, candidate := range checks {
+		if _, err := fs.Get(ctx, candidate, &fs.GetArgs{NoLog: true}); err == nil {
+			return fmt.Errorf("document move conflict: %s already exists; choose a different name or directory", path.Base(candidate))
+		} else if !errs.IsObjectNotFound(err) {
+			return err
+		}
+	}
+	if path.Dir(src) != path.Dir(dst) {
+		if err = fs.Move(ctx, src, path.Dir(dst)); err != nil {
+			return err
+		}
+		src = intermediate
+	}
+	if src != dst {
+		if err = fs.Rename(ctx, src, path.Base(dst)); err != nil {
 			return err
 		}
 	}
