@@ -16,10 +16,46 @@ import (
 
 	"github.com/alist-org/alist/v3/internal/conf"
 	"github.com/alist-org/alist/v3/internal/model"
+	"github.com/alist-org/alist/v3/internal/op"
 	"github.com/alist-org/alist/v3/internal/stream"
 	"github.com/alist-org/alist/v3/pkg/http_range"
 	"github.com/alist-org/alist/v3/pkg/utils"
 )
+
+func TestDownloadCacheRejectsStoppedClient(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == fileAPI+"list" {
+			fmt.Fprint(w, `{"items":[{"file_id":"f","name":"file.bin","type":"file","size":1}]}`)
+			return
+		}
+		fmt.Fprintf(w, `{"url":"https://download.example/file","method":"GET","expiration":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	}
+	d, old := testDriver(t, handler)
+	d.Storage = model.Storage{MountPath: "/" + t.Name(), Status: op.WORK}
+	first, _, err := op.Link(context.Background(), d, "/file.bin", model.LinkArgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, _, err := op.Link(context.Background(), d, "/file.bin", model.LinkArgs{})
+	if err != nil || cached != first {
+		t.Fatalf("live link was not cached: %v", err)
+	}
+	if err := old.close(); err != nil {
+		t.Fatal(err)
+	}
+	replacement, _ := testDriver(t, handler)
+	d.mu.Lock()
+	d.state = replacement.state
+	d.mu.Unlock()
+	refreshed, _, err := op.Link(context.Background(), d, "/file.bin", model.LinkArgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed == first {
+		_, err := refreshed.RangeReadCloser.RangeRead(context.Background(), http_range.Range{Length: 1})
+		t.Fatalf("reinitialized storage reused stopped client's cached link: %v", err)
+	}
+}
 
 func TestDownloadConfiguredSerialChunks(t *testing.T) {
 	conf.Conf = conf.DefaultConfig()

@@ -74,6 +74,7 @@ func (c *apiClient) configureDownload(link *model.Link, fileID string, size int6
 		return err
 	}
 	partSize := int64(cfg.PartSizeMB) * 1024 * 1024
+	link.CacheContext = c.life
 	link.Concurrency, link.PartSize = 1, int(partSize)
 	fileSlot := make(chan struct{}, 1)
 	expires := time.Now().Add(*link.Expiration)

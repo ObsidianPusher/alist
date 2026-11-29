@@ -32,6 +32,8 @@ type Link struct {
 
 	Expiration *time.Duration // local cache expire Duration
 	IPCacheKey bool           `json:"-"` // add ip to cache key
+	// CacheContext invalidates a cached link when its owning client stops.
+	CacheContext context.Context `json:"-"`
 
 	//for accelerating request, use multi-thread downloading
 	Concurrency int `json:"concurrency"`

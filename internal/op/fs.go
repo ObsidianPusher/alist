@@ -297,6 +297,15 @@ func GetUnwrap(ctx context.Context, storage driver.Driver, path string) (model.O
 var linkCache = cachex.NewBoundedTTLCache[*model.Link](linkCacheMaxEntries, 16)
 var linkG singleflight.Group[*model.Link]
 
+func cachedLink(key string) (*model.Link, bool) {
+	link, ok := linkCache.Get(key)
+	if ok && link.CacheContext != nil && link.CacheContext.Err() != nil {
+		linkCache.Del(key)
+		return nil, false
+	}
+	return link, ok
+}
+
 // Link get link, if is an url. should have an expiry time
 func Link(ctx context.Context, storage driver.Driver, path string, args model.LinkArgs) (*model.Link, model.Obj, error) {
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
@@ -311,11 +320,11 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 	}
 	baseKey := Key(storage, path)
 	if args.IP != "" {
-		if link, ok := linkCache.Get(baseKey + ":" + args.IP); ok {
+		if link, ok := cachedLink(baseKey + ":" + args.IP); ok {
 			return link, file, nil
 		}
 	}
-	if link, ok := linkCache.Get(baseKey); ok {
+	if link, ok := cachedLink(baseKey); ok {
 		return link, file, nil
 	}
 	fn := func() (*model.Link, error) {
