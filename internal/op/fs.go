@@ -582,6 +582,11 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	tempPath := stdpath.Join(dstDirPath, tempName)
 	fi, err := GetUnwrap(ctx, storage, dstPath)
 	if err == nil {
+		if checker, ok := storage.(driver.OverwriteChecker); ok {
+			if err := checker.CheckOverwrite(ctx, fi); err != nil {
+				return err
+			}
+		}
 		if fi.GetSize() == 0 {
 			err = Remove(ctx, storage, dstPath)
 			if err != nil {

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alist-org/alist/v3/internal/db"
@@ -16,12 +17,24 @@ import (
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 // Although the driver type is stored,
 // there is a storage in each driver,
 // so it should actually be a storage, just wrapped by the driver
 var storagesMap generic_sync.MapOf[string, driver.Driver]
+
+// Bounded stripes serialize each storage's lifecycle without retaining deleted IDs.
+var storageLifecycleLocks [64]sync.Mutex
+
+func lockStorageLifecycle(id uint) func() {
+	mu := &storageLifecycleLocks[id%uint(len(storageLifecycleLocks))]
+	mu.Lock()
+	return mu.Unlock
+}
 
 func GetAllStorages() []driver.Driver {
 	return storagesMap.Values()
@@ -121,6 +134,8 @@ func initStorage(ctx context.Context, storage model.Storage, storageDriver drive
 }
 
 func EnableStorage(ctx context.Context, id uint) error {
+	unlock := lockStorageLifecycle(id)
+	defer unlock()
 	storage, err := db.GetStorageById(id)
 	if err != nil {
 		return errors.WithMessage(err, "failed get storage")
@@ -141,6 +156,8 @@ func EnableStorage(ctx context.Context, id uint) error {
 }
 
 func DisableStorage(ctx context.Context, id uint) error {
+	unlock := lockStorageLifecycle(id)
+	defer unlock()
 	storage, err := db.GetStorageById(id)
 	if err != nil {
 		return errors.WithMessage(err, "failed get storage")
@@ -159,7 +176,9 @@ func DisableStorage(ctx context.Context, id uint) error {
 	// delete the storage in the memory
 	storage.Disabled = true
 	storage.SetStatus(DISABLED)
-	err = db.UpdateStorage(storage)
+	// Drop may have persisted rotated credentials after the row was read.
+	err = db.GetDb().Model(&model.Storage{}).Where("id = ?", storage.ID).
+		Updates(map[string]interface{}{"disabled": true, "status": storage.Status}).Error
 	if err != nil {
 		return errors.WithMessage(err, "failed update storage in db")
 	}
@@ -172,6 +191,8 @@ func DisableStorage(ctx context.Context, id uint) error {
 // get old storage first
 // drop the storage then reinitialize
 func UpdateStorage(ctx context.Context, storage model.Storage) error {
+	unlock := lockStorageLifecycle(storage.ID)
+	defer unlock()
 	oldStorage, err := db.GetStorageById(storage.ID)
 	if err != nil {
 		return errors.WithMessage(err, "failed get old storage")
@@ -179,11 +200,37 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 	if oldStorage.Driver != storage.Driver {
 		return errors.Errorf("driver cannot be changed")
 	}
+	var completeUpdate func(bool)
+	defer func() {
+		if completeUpdate != nil {
+			completeUpdate(false)
+		}
+	}()
+	if !oldStorage.Disabled {
+		active, err := GetStorageByMountPath(oldStorage.MountPath)
+		if err != nil {
+			return errors.WithMessage(err, "failed get storage driver")
+		}
+		if preparer, ok := active.(driver.StorageUpdatePreparer); ok {
+			completeUpdate, err = preparer.PrepareStorageUpdate(ctx, storage.Addition)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	storage.Modified = time.Now()
 	storage.MountPath = utils.FixAndCleanPath(storage.MountPath)
-	err = db.UpdateStorage(&storage)
+	if completeUpdate != nil {
+		err = db.GetDb().Session(&gorm.Session{Logger: logger.Discard}).Save(&storage).Error
+	} else {
+		err = db.UpdateStorage(&storage)
+	}
 	if err != nil {
 		return errors.WithMessage(err, "failed update storage in database")
+	}
+	if completeUpdate != nil {
+		completeUpdate(true)
+		completeUpdate = nil
 	}
 	if storage.Disabled {
 		return nil
@@ -208,6 +255,8 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 }
 
 func DeleteStorageById(ctx context.Context, id uint) error {
+	unlock := lockStorageLifecycle(id)
+	defer unlock()
 	storage, err := db.GetStorageById(id)
 	if err != nil {
 		return errors.WithMessage(err, "failed get storage")
@@ -232,7 +281,40 @@ func DeleteStorageById(ctx context.Context, id uint) error {
 	return nil
 }
 
-// MustSaveDriverStorage call from specific driver
+// SaveDriverStorageAddition persists credentials without overwriting other storage fields.
+func SaveDriverStorageAddition(id uint, expected string, addition driver.Additional) (string, error) {
+	if id == 0 {
+		return "", errors.New("storage must be saved before updating credentials")
+	}
+	next, err := utils.Json.MarshalToString(addition)
+	if err != nil {
+		return "", errors.New("failed to encode storage credentials")
+	}
+	// Credential-bearing SQL must not be printed by GORM's error logger.
+	conn := db.GetDb().Session(&gorm.Session{Logger: logger.Discard})
+	err = conn.Transaction(func(tx *gorm.DB) error {
+		var current model.Storage
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "addition").First(&current, id).Error; err != nil {
+			return errors.New("failed to read storage credentials")
+		}
+		// Compare bytes in Go: database collations may treat tokens as case-insensitive.
+		if current.Addition == next {
+			return nil
+		}
+		if current.Addition != expected {
+			return errors.New("storage credentials changed concurrently; reload storage")
+		}
+		if err := tx.Model(&model.Storage{}).Where("id = ?", id).Update("addition", next).Error; err != nil {
+			return errors.New("failed to persist storage credentials")
+		}
+		return nil
+	})
+	if err != nil {
+		return "", errors.New("failed to persist storage credentials; storage may have changed concurrently")
+	}
+	return next, nil
+}
+
 func MustSaveDriverStorage(driver driver.Driver) {
 	err := saveDriverStorage(driver)
 	if err != nil {
@@ -240,9 +322,16 @@ func MustSaveDriverStorage(driver driver.Driver) {
 	}
 }
 
-func saveDriverStorage(driver driver.Driver) error {
-	storage := driver.GetStorage()
-	addition := driver.GetAddition()
+func saveDriverStorage(storageDriver driver.Driver) error {
+	storage := storageDriver.GetStorage()
+	if saver, ok := storageDriver.(driver.AdditionSaver); ok {
+		saveErr := saver.SaveAddition()
+		if err := db.GetDb().Model(&model.Storage{}).Where("id = ?", storage.ID).Update("status", storage.Status).Error; err != nil {
+			return errors.New("failed to save storage status")
+		}
+		return saveErr
+	}
+	addition := storageDriver.GetAddition()
 	str, err := utils.Json.MarshalToString(addition)
 	if err != nil {
 		return errors.Wrap(err, "error while marshal addition")

@@ -86,6 +86,22 @@ type Put interface {
 	Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up UpdateProgress) error
 }
 
+// OverwriteChecker can reject replacement before the upload pipeline mutates the destination.
+type OverwriteChecker interface {
+	CheckOverwrite(ctx context.Context, existing model.Obj) error
+}
+
+// AdditionSaver owns durable Addition updates. The core only saves its status.
+type AdditionSaver interface {
+	SaveAddition() error
+}
+
+// StorageUpdatePreparer freezes credential rotation during configuration writes.
+// The caller must invoke the returned completion function once, with the save outcome.
+type StorageUpdatePreparer interface {
+	PrepareStorageUpdate(ctx context.Context, addition string) (complete func(committed bool), err error)
+}
+
 //type WriteResult interface {
 //	MkdirResult
 //	MoveResult

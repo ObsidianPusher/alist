@@ -16,9 +16,10 @@ var driverMap = map[string]DriverConstructor{}
 var driverInfoMap = map[string]driver.Info{}
 
 var supportedDriverNames = map[string]struct{}{
-	"Local":        {},
-	"Crypt":        {},
-	"BaiduNetdisk": {},
+	"AliyunDriveOpen": {},
+	"Local":           {},
+	"Crypt":           {},
+	"BaiduNetdisk":    {},
 }
 
 func isSupportedDriver(name string) bool {

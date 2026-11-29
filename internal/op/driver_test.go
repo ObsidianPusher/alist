@@ -15,3 +15,13 @@ func TestDriverItemsMap(t *testing.T) {
 		t.Errorf("expected driverInfoMap not empty, but got empty")
 	}
 }
+
+func TestAliyunDriveOpenIsRegistered(t *testing.T) {
+	constructor, err := op.GetDriver("AliyunDriveOpen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if constructor().Config().Name != "AliyunDriveOpen" {
+		t.Fatal("incorrect registered driver")
+	}
+}

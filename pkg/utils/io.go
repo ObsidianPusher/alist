@@ -24,13 +24,16 @@ func (rf readerFunc) Read(p []byte) (n int, err error) { return rf(p) }
 // - context has been added in order to propagate cancellation
 // - I do not return the number of bytes written, has it is not useful in my use case
 func CopyWithCtx(ctx context.Context, out io.Writer, in io.Reader, size int64, progress func(percentage float64)) error {
+	if size >= 0 {
+		in = io.LimitReader(in, size)
+	}
 	// Copy will call the Reader and Writer interface multiple time, in order
 	// to copy by chunk (avoiding loading the whole file in memory).
 	// I insert the ability to cancel before read time as it is the earliest
 	// possible in the call process.
 	var finish int64 = 0
 	s := size / 100
-	_, err := CopyWithBuffer(out, readerFunc(func(p []byte) (int, error) {
+	written, err := CopyWithBuffer(out, readerFunc(func(p []byte) (int, error) {
 		// golang non-blocking channel: https://gobyexample.com/non-blocking-channel-operations
 		select {
 		// if context has been canceled
@@ -47,6 +50,9 @@ func CopyWithCtx(ctx context.Context, out io.Writer, in io.Reader, size int64, p
 			return n, err
 		}
 	}))
+	if err == nil && size >= 0 && written != size {
+		return io.ErrUnexpectedEOF
+	}
 	return err
 }
 

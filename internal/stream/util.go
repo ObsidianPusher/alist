@@ -2,9 +2,11 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/alist-org/alist/v3/internal/errs"
 	"github.com/alist-org/alist/v3/internal/model"
@@ -68,11 +70,11 @@ func GetRangeReadCloserFromLink(size int64, link *model.Link) (model.RangeReadCl
 	return &resultRangeReadCloser, nil
 }
 
-func RequestRangedHttp(ctx context.Context, link *model.Link, offset, length int64) (*http.Response, error) {
-	header := net.ProcessHeader(http.Header{}, link.Header)
-	header = http_range.ApplyRangeToHttpHeader(http_range.Range{Start: offset, Length: length}, header)
+// The deadline limits each network wait, not the duration of the whole file.
+const downloadIdleTimeout = 2 * time.Minute
 
-	return net.RequestHttp(ctx, "GET", header, link.URL)
+func RequestRangedHttp(ctx context.Context, link *model.Link, offset, length int64) (*http.Response, error) {
+	return requestRangedHTTP(ctx, link, offset, length, downloadIdleTimeout)
 }
 
 // 139 cloud does not properly return 206 http status code, add a hack here
@@ -85,4 +87,44 @@ func checkContentRange(header *http.Header, offset int64) bool {
 		return true
 	}
 	return false
+}
+
+func requestRangedHTTP(ctx context.Context, link *model.Link, offset, length int64, idle time.Duration) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(idle, func() { cancel(context.DeadlineExceeded) })
+	header := net.ProcessHeader(http.Header{}, link.Header)
+	header = http_range.ApplyRangeToHttpHeader(http_range.Range{Start: offset, Length: length}, header)
+	response, err := net.RequestHttp(ctx, "GET", header, link.URL)
+	timer.Stop()
+	if err != nil {
+		cause := context.Cause(ctx)
+		cancel(context.Canceled)
+		if cause != nil {
+			return nil, cause
+		}
+		return nil, err
+	}
+	response.Body = &idleReadCloser{ReadCloser: response.Body, ctx: ctx, cancel: cancel, idle: idle}
+	return response, nil
+}
+
+type idleReadCloser struct {
+	io.ReadCloser
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	idle   time.Duration
+}
+
+func (r *idleReadCloser) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(r.idle, func() { r.cancel(context.DeadlineExceeded) })
+	n, err := r.ReadCloser.Read(p)
+	timer.Stop()
+	if err != nil && errors.Is(context.Cause(r.ctx), context.DeadlineExceeded) {
+		return n, context.DeadlineExceeded
+	}
+	return n, err
+}
+func (r *idleReadCloser) Close() error {
+	r.cancel(context.Canceled)
+	return r.ReadCloser.Close()
 }
