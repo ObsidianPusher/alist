@@ -9,12 +9,14 @@ import (
 const defaultChunkChars = 1200
 
 type Chunk struct {
-	ID      string `json:"section_id"`
-	Heading string `json:"heading,omitempty"`
-	Ordinal int    `json:"ordinal"`
-	Start   int    `json:"start"`
-	End     int    `json:"end"`
-	Content string `json:"content"`
+	metadata documentMetadata
+	links    []string
+	ID       string `json:"section_id"`
+	Heading  string `json:"heading,omitempty"`
+	Ordinal  int    `json:"ordinal"`
+	Start    int    `json:"start"`
+	End      int    `json:"end"`
+	Content  string `json:"content"`
 }
 
 // ChunkMarkdown splits Markdown at headings and paragraph boundaries. Start and
@@ -25,7 +27,8 @@ func ChunkMarkdown(content string, maxChars int) []Chunk {
 	}
 	var chunks []Chunk
 	headings := make([]string, 6)
-	offset := 0
+	meta, bodyStart := markdownMetadata(content)
+	offset := bodyStart
 	section := ""
 	var paragraph []string
 	var fence byte
@@ -39,12 +42,12 @@ func ChunkMarkdown(content string, maxChars int) []Chunk {
 		}
 		start := paragraphStart
 		for _, part := range splitChunk(text, maxChars) {
-			chunks = append(chunks, Chunk{ID: fmt.Sprintf("section-%d", len(chunks)+1), Heading: section, Ordinal: len(chunks), Start: start, End: start + len(part), Content: part})
+			chunks = append(chunks, Chunk{metadata: meta, ID: fmt.Sprintf("section-%d", len(chunks)+1), Heading: section, Ordinal: len(chunks), Start: start, End: start + len(part), Content: part})
 			start += len(part)
 		}
 		paragraph = nil
 	}
-	for _, line := range strings.SplitAfter(content, "\n") {
+	for _, line := range strings.SplitAfter(content[bodyStart:], "\n") {
 		raw := strings.TrimSuffix(line, "\n")
 		trimmed := strings.TrimLeft(raw, " ")
 		if len(raw)-len(trimmed) <= 3 && len(trimmed) > 0 && (trimmed[0] == '`' || trimmed[0] == '~') {
@@ -81,6 +84,9 @@ func ChunkMarkdown(content string, maxChars int) []Chunk {
 		offset += len(line)
 	}
 	flush()
+	if len(chunks) == 0 {
+		chunks = append(chunks, Chunk{metadata: meta, ID: "section-1", Heading: section, Start: len(content), End: len(content)})
+	}
 	return chunks
 }
 

@@ -36,6 +36,7 @@ require (
 	github.com/u2takey/ffmpeg-go v0.5.0
 	github.com/winfsp/cgofuse v1.5.1-0.20230130140708-f87f5db493b5
 	github.com/xhofe/tache v0.1.3
+	github.com/yuin/goldmark v1.8.7
 	github.com/yeka/zip v0.0.0-20231116150916-03d6312748a9
 	golang.org/x/crypto v0.39.0
 	golang.org/x/exp v0.0.0-20240904232852-e7e105dedf7e

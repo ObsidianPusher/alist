@@ -14,21 +14,29 @@ import (
 )
 
 type SearchResult struct {
-	Path      string    `json:"path"`
-	SectionID string    `json:"section_id"`
-	Heading   string    `json:"heading,omitempty"`
-	Start     int       `json:"start"`
-	End       int       `json:"end"`
-	Snippet   string    `json:"snippet"`
-	Score     float64   `json:"score"`
-	Revision  string    `json:"revision"`
-	Modified  time.Time `json:"modified"`
+	MatchedFields []string  `json:"matched_fields,omitempty"`
+	MatchType     string    `json:"match_type,omitempty"`
+	Path          string    `json:"path"`
+	SectionID     string    `json:"section_id"`
+	Heading       string    `json:"heading,omitempty"`
+	Start         int       `json:"start"`
+	End           int       `json:"end"`
+	Snippet       string    `json:"snippet"`
+	Score         float64   `json:"score"`
+	Revision      string    `json:"revision"`
+	Modified      time.Time `json:"modified"`
 }
 type Index struct {
 	mu    sync.Mutex
 	index bleve.Index
 }
 type indexedDoc struct {
+	DocIDKey   string    `json:"doc_id_key"`
+	DocID      string    `json:"doc_id"`
+	Links      []string  `json:"links"`
+	Title      string    `json:"title"`
+	Aliases    []string  `json:"aliases"`
+	Tags       []string  `json:"tags"`
 	Path       string    `json:"path"`
 	PathSearch string    `json:"path_search"`
 	SectionID  string    `json:"section_id"`
@@ -77,7 +85,11 @@ func (i *Index) Upsert(p, c, r string) error {
 	return i.UpsertAt(p, c, r, time.Now())
 }
 func (i *Index) UpsertAt(p, c, r string, modified time.Time) error {
-	return i.Replace(p, r, modified, ChunkMarkdown(c, defaultChunkChars))
+	chunks := ChunkMarkdown(c, defaultChunkChars)
+	if len(chunks) > 0 {
+		chunks[0].links = markdownLinks(p, c)
+	}
+	return i.Replace(p, r, modified, chunks)
 }
 func (i *Index) Replace(p, revision string, modified time.Time, chunks []Chunk) error {
 	i.mu.Lock()
@@ -90,9 +102,10 @@ func (i *Index) Replace(p, revision string, modified time.Time, chunks []Chunk) 
 	for _, id := range ids {
 		batch.Delete(id)
 	}
+	title := documentTitle(p, chunks)
 	for _, chunk := range chunks {
 		id := p + "#" + chunk.ID
-		batch.Index(id, indexedDoc{Path: p, PathSearch: p, SectionID: chunk.ID, Heading: chunk.Heading, Ordinal: chunk.Ordinal, Start: chunk.Start, End: chunk.End, Content: chunk.Content, Revision: revision, Modified: modified})
+		batch.Index(id, indexedDoc{DocIDKey: revisionKey(chunk.metadata.ID), DocID: chunk.metadata.ID, Links: chunk.links, Title: title, Aliases: chunk.metadata.Aliases, Tags: chunk.metadata.Tags, Path: p, PathSearch: p, SectionID: chunk.ID, Heading: chunk.Heading, Ordinal: chunk.Ordinal, Start: chunk.Start, End: chunk.End, Content: chunk.Content, Revision: revision, Modified: modified})
 	}
 	return i.index.Batch(batch)
 }
@@ -170,19 +183,11 @@ func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error
 			if strings.ContainsFunc(term, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
 				literalTerms = append(literalTerms, term)
 			}
-			match := bleve.NewMatchPhraseQuery(term)
-			match.SetField("content")
-			heading := bleve.NewMatchPhraseQuery(term)
-			heading.SetField("heading")
-			terms = append(terms, bleve.NewDisjunctionQuery(match, heading))
+			terms = append(terms, metadataMatch(term, true))
 		}
 		query = bleve.NewConjunctionQuery(terms...)
 	case "exact":
-		match := bleve.NewMatchPhraseQuery(q)
-		match.SetField("content")
-		heading := bleve.NewMatchPhraseQuery(q)
-		heading.SetField("heading")
-		query = bleve.NewDisjunctionQuery(match, heading)
+		query = metadataMatch(q, true)
 		if strings.ContainsFunc(q, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
 			literalTerms = append(literalTerms, strings.ToLower(q))
 		}
@@ -191,11 +196,7 @@ func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error
 		match.SetField("path_search")
 		query = match
 	default: // any
-		match := bleve.NewMatchQuery(q)
-		match.SetField("content")
-		heading := bleve.NewMatchQuery(q)
-		heading.SetField("heading")
-		query = bleve.NewDisjunctionQuery(match, heading)
+		query = metadataMatch(q, false)
 	}
 	if prefix != "" {
 		prefixQuery := bleve.NewPrefixQuery(prefix)
@@ -205,7 +206,7 @@ func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error
 	}
 	req := bleve.NewSearchRequest(query)
 	req.Size = limit
-	req.Fields = []string{"path", "section_id", "heading", "start", "end", "revision", "modified", "content"}
+	req.Fields = []string{"path", "section_id", "heading", "start", "end", "revision", "modified", "content", "title", "aliases", "tags"}
 	out := []SearchResult{}
 	seen := map[string]struct{}{}
 	for len(out) < limit {
@@ -225,9 +226,28 @@ func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error
 			heading, _ := h.Fields["heading"].(string)
 			lower := strings.ToLower(c)
 			lowerHeading := strings.ToLower(heading)
+			values := map[string][]string{"content": {c}, "heading": {heading}}
+			for _, field := range []string{"title", "aliases", "tags"} {
+				values[field] = storedStrings(h.Fields[field])
+			}
+			matchedFields := []string{}
+			for _, field := range []string{"title", "aliases", "tags", "heading", "content"} {
+				for _, value := range values[field] {
+					if strings.Contains(strings.ToLower(value), strings.ToLower(q)) {
+						matchedFields = append(matchedFields, field)
+						break
+					}
+				}
+			}
 			valid := true
 			for _, term := range literalTerms {
-				if !strings.Contains(lower, term) && !strings.Contains(lowerHeading, term) {
+				found := strings.Contains(lower, term) || strings.Contains(lowerHeading, term)
+				for _, field := range []string{"title", "aliases", "tags"} {
+					for _, value := range values[field] {
+						found = found || strings.Contains(strings.ToLower(value), term)
+					}
+				}
+				if !found {
 					valid = false
 					break
 				}
@@ -261,7 +281,7 @@ func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error
 			case string:
 				modified, _ = time.Parse(time.RFC3339Nano, value)
 			}
-			out = append(out, SearchResult{Path: p, SectionID: sectionID, Heading: heading, Start: int(start), End: int(end), Snippet: c, Score: h.Score, Revision: r, Modified: modified})
+			out = append(out, SearchResult{MatchedFields: matchedFields, Path: p, SectionID: sectionID, Heading: heading, Start: int(start), End: int(end), Snippet: c, Score: h.Score, Revision: r, Modified: modified})
 		}
 
 		if len(out) >= limit || len(res.Hits) < req.Size {
@@ -270,4 +290,47 @@ func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error
 		req.From += len(res.Hits)
 	}
 	return out, nil
+}
+
+// Query each value-bearing field separately; Chinese literal validation below
+// prevents phrase matches from joining separate array entries.
+func metadataMatch(text string, phrase bool) querypkg.Query {
+	queries := make([]querypkg.Query, 0, 5)
+	for n, field := range []string{"title", "aliases", "tags", "heading", "content"} {
+		boost := float64([]int{6, 5, 3, 4, 1}[n])
+		if phrase {
+			q := bleve.NewMatchPhraseQuery(text)
+			q.SetField(field)
+			q.SetBoost(boost)
+			queries = append(queries, q)
+		} else {
+			q := bleve.NewMatchQuery(text)
+			q.SetField(field)
+			q.SetBoost(boost)
+			queries = append(queries, q)
+		}
+	}
+	return bleve.NewDisjunctionQuery(queries...)
+}
+func storedStrings(value interface{}) []string {
+	switch v := value.(type) {
+	case string:
+		return []string{v}
+	case []interface{}:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func revisionKey(id string) string {
+	if id == "" {
+		return ""
+	}
+	return revision([]byte(id))
 }

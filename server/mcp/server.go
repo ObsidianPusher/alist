@@ -121,8 +121,9 @@ type insertAfterInput struct {
 	ExpectedRevision string `json:"expected_revision"`
 }
 type contextInput struct {
-	Query       string `json:"query"`
-	PathPrefix  string `json:"path_prefix,omitempty"`
+	Path        string `json:"path"`
+	SectionID   string `json:"section_id,omitempty"`
+	Depth       int    `json:"depth,omitempty"`
 	BudgetChars int    `json:"budget_chars,omitempty"`
 }
 type diffInput struct {
@@ -275,13 +276,18 @@ func newRuntime(config conf.MCPConfig) (*runtimeState, error) {
 	}
 	_, _ = svc.RebuildAsync(context.Background())
 	server := protocol.NewServer(&protocol.Implementation{Name: "alist-docs", Version: "1.0.0"}, nil)
-	protocol.AddTool(server, &protocol.Tool{Name: "docs_query", Description: "Recommended daily entry point: search results include path, section_id, snippet, and revision. Set include_context=true only when a concatenated text context is needed. Search covers section headings and body text. Explicit match_mode=all requires every whitespace-separated searchable term as a phrase in either field of the same section and never falls back. Omitting match_mode tries all then any and reports partial matching. Other modes: any (broad recall; smart is a legacy alias), exact (phrase within heading or body), or path (relative document path). path_prefix filters relative document paths. If no results are found, follow recommended_next or call docs_list to discover documents. Use docs_read only when the returned snippet is insufficient."}, func(ctx context.Context, _ *protocol.CallToolRequest, in queryInput) (*protocol.CallToolResult, docs.QueryResult, error) {
+	protocol.AddTool(server, &protocol.Tool{Name: "docs_query", Description: "Recommended daily entry point: search results include path, section_id, snippet, and revision. Set include_context=true only when a concatenated text context is needed. Search covers titles, aliases, tags, section headings and body text with field weighting. Results report match_type (strict/partial) and literal matched_fields. Explicit match_mode=all requires every whitespace-separated searchable term as a phrase in a single searchable field of the same section and never falls back. Omitting match_mode tries all then any and reports partial matching. Other modes: any (broad recall; smart is a legacy alias), exact (phrase within heading or body), or path (relative document path). path_prefix filters relative document paths. If no results are found, follow recommended_next or call docs_list to discover documents. Use docs_read only when the returned snippet is insufficient."}, func(ctx context.Context, _ *protocol.CallToolRequest, in queryInput) (*protocol.CallToolResult, docs.QueryResult, error) {
 		r, e := svc.Query(in.Query, in.PathPrefix, in.MatchMode, in.Limit, in.BudgetChars)
 		if !in.IncludeContext {
 			r.Context = ""
 		}
 		return success(), r, e
 	})
+	protocol.AddTool(server, &protocol.Tool{Name: "docs_context", Description: "Read a document or section and linked documents/backlinks. path accepts a relative .md path or unique frontmatter id. depth defaults to 1 (1-3), budget_chars defaults to 8000 (1-16000); at most 20 documents. Returns source paths, sections, revisions, explicit relations and truncation status."}, func(ctx context.Context, _ *protocol.CallToolRequest, in contextInput) (*protocol.CallToolResult, docs.RelatedContext, error) {
+		r, e := svc.RelatedContext(ctx, in.Path, in.SectionID, in.Depth, in.BudgetChars)
+		return success(), r, e
+	})
+
 	if false { // retired low-level tools; retained temporarily only as implementation reference
 		protocol.AddTool(server, &protocol.Tool{Name: "docs_diff", Description: "Compare a historical snapshot with the current document"}, func(ctx context.Context, _ *protocol.CallToolRequest, in diffInput) (*protocol.CallToolResult, docs.DiffResult, error) {
 			r, e := svc.Diff(ctx, in.Path, in.FromRevision)

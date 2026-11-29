@@ -756,6 +756,12 @@ func (s *Service) Query(query, prefix, mode string, limit, budget int) (QueryRes
 		results = validateLiveResults(results)
 		fellBackToAny = len(results) > 0
 	}
+	for n := range results {
+		results[n].MatchType = "strict"
+		if fellBackToAny || mode == "any" || mode == "smart" {
+			results[n].MatchType = "partial"
+		}
+	}
 	parts, used := make([]string, 0, len(results)), 0
 	for _, result := range results {
 		part := result.Path + "#" + result.SectionID + "\n" + result.Snippet

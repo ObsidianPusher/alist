@@ -105,4 +105,13 @@ func TestEditMoveReturnsRevisionUsableForNextEdit(t *testing.T) {
 	call("docs_edit", map[string]any{"kind": "append", "path": "mocker/renamed.md", "content": "后续编辑。", "expected_revision": moved["revision"]})
 	updated := call("docs_read", map[string]any{"path": "mocker/renamed.md"})
 	require.Contains(t, updated["content"], "后续编辑。")
+	{
+		result := call("docs_context", map[string]any{"path": "mocker/renamed.md", "depth": 1, "budget_chars": 100})
+		sections, ok := result["sections"].([]any)
+		require.True(t, ok)
+		require.NotEmpty(t, sections)
+		first := sections[0].(map[string]any)
+		require.Equal(t, "mocker/renamed.md", first["path"])
+		require.Equal(t, updated["revision"], first["revision"])
+	}
 }
