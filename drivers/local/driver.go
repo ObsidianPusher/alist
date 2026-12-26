@@ -23,6 +23,7 @@ import (
 	"github.com/alist-org/alist/v3/pkg/utils"
 	"github.com/alist-org/alist/v3/server/common"
 	"github.com/alist-org/times"
+	"github.com/google/uuid"
 	cp "github.com/otiai10/copy"
 	log "github.com/sirupsen/logrus"
 	_ "golang.org/x/image/webp"
@@ -322,24 +323,42 @@ func (d *Local) Remove(ctx context.Context, obj model.Obj) error {
 }
 
 func (d *Local) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fullPath := filepath.Join(dstDir.GetPath(), stream.GetName())
-	out, err := os.Create(fullPath)
+	info, err := os.Stat(fullPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	// Stage beside the destination so a failed upload cannot truncate it.
+	tempPath := filepath.Join(dstDir.GetPath(), ".alist-upload-"+uuid.NewString())
+	out, err := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		_ = out.Close()
-		if errors.Is(err, context.Canceled) {
-			_ = os.Remove(fullPath)
-		}
+		_ = os.Remove(tempPath)
 	}()
 	err = utils.CopyWithCtx(ctx, out, stream, stream.GetSize(), up)
 	if err != nil {
 		return err
 	}
-	err = os.Chtimes(fullPath, stream.ModTime(), stream.ModTime())
+	if info != nil {
+		if err := out.Chmod(info.Mode().Perm()); err != nil {
+			return err
+		}
+	}
+	err = os.Chtimes(tempPath, stream.ModTime(), stream.ModTime())
 	if err != nil {
 		log.Errorf("[local] failed to change time of %s: %s", fullPath, err)
 	}
-	return nil
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, fullPath)
 }

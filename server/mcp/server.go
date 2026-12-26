@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/alist-org/alist/v3/pkg/utils"
 	"github.com/gin-gonic/gin"
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
+	log "github.com/sirupsen/logrus"
 )
 
 type searchInput struct {
@@ -168,15 +170,26 @@ func success() *protocol.CallToolResult {
 }
 
 type runtimeState struct {
-	handler         http.Handler
-	svc             *docs.Service
-	maintenanceStop chan struct{}
-	requests        atomic.Int64
-	retired         atomic.Bool
-	closeOnce       sync.Once
+	handler             http.Handler
+	svc                 *docs.Service
+	docsRoot            string
+	maintenanceStop     chan struct{}
+	maintenanceInterval time.Duration
+	requests            atomic.Int64
+	retired             atomic.Bool
+	closeOnce           sync.Once
+	editsMu             sync.Mutex
+	editedPaths         map[string]struct{}
 }
 
-const encodingMaintenanceInterval = 6 * time.Hour
+func (s *runtimeState) acquire() bool {
+	s.requests.Add(1)
+	if s.retired.Load() {
+		s.release()
+		return false
+	}
+	return true
+}
 
 func (s *runtimeState) release() {
 	if s.requests.Add(-1) == 0 && s.retired.Load() {
@@ -197,7 +210,51 @@ func (s *runtimeState) close() {
 		if s.svc != nil {
 			_ = s.svc.Close()
 		}
+		if s.retired.Load() {
+			// Replay only changed paths: the replacement scan may predate edits.
+			s.editsMu.Lock()
+			paths := make([]string, 0, len(s.editedPaths))
+			for p := range s.editedPaths {
+				paths = append(paths, p)
+			}
+			s.editsMu.Unlock()
+			if err := refreshActive(context.Background(), s.docsRoot, s.svc, paths...); err != nil {
+				log.Warnf("mcp refresh edited document indexes: %v", err)
+			}
+		}
 	})
+}
+
+func (s *runtimeState) rememberEdits(paths ...string) {
+	s.editsMu.Lock()
+	defer s.editsMu.Unlock()
+	if s.editedPaths == nil {
+		s.editedPaths = make(map[string]struct{})
+	}
+	for _, p := range paths {
+		s.editedPaths[p] = struct{}{}
+	}
+}
+
+// Pin the active runtime while synchronizing. Retain the paths so another
+// replacement during synchronization can replay them without scanning the root.
+func refreshActive(ctx context.Context, root string, edited *docs.Service, paths ...string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	for {
+		state := active.Load()
+		if state == nil || state.svc == nil || state.svc == edited || state.docsRoot != root {
+			return nil
+		}
+		if !state.acquire() {
+			continue
+		}
+		state.rememberEdits(paths...)
+		err := state.svc.RefreshIndex(ctx, paths...)
+		state.release()
+		return err
+	}
 }
 
 func (s *runtimeState) startMaintenance() {
@@ -205,7 +262,11 @@ func (s *runtimeState) startMaintenance() {
 		return
 	}
 	utils.GoSafe("mcp-document-maintenance", func() {
-		ticker := time.NewTicker(encodingMaintenanceInterval)
+		interval := s.maintenanceInterval
+		if interval <= 0 {
+			interval = time.Duration(conf.DefaultMCPConfig().MaintenanceIntervalMinutes) * time.Minute
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -233,14 +294,19 @@ func Register(g *gin.RouterGroup) error {
 		return err
 	}
 	g.Any("", func(c *gin.Context) {
-		state := active.Load()
-		if state == nil {
-			c.Status(http.StatusNotFound)
+		for {
+			state := active.Load()
+			if state == nil {
+				c.Status(http.StatusNotFound)
+				return
+			}
+			if !state.acquire() {
+				continue
+			}
+			defer state.release()
+			state.handler.ServeHTTP(c.Writer, c.Request)
 			return
 		}
-		state.requests.Add(1)
-		defer state.release()
-		state.handler.ServeHTTP(c.Writer, c.Request)
 	})
 	return nil
 }
@@ -267,6 +333,7 @@ func Reload() error {
 }
 
 func newRuntime(config conf.MCPConfig) (*runtimeState, error) {
+	config = config.WithDefaults()
 	if config.TokenHash == "" {
 		return nil, fmt.Errorf("mcp token_hash is required when enabled")
 	}
@@ -275,15 +342,16 @@ func newRuntime(config conf.MCPConfig) (*runtimeState, error) {
 		return nil, err
 	}
 	_, _ = svc.RebuildAsync(context.Background())
+	state := &runtimeState{svc: svc, docsRoot: config.DocsRoot, maintenanceStop: make(chan struct{}), maintenanceInterval: time.Duration(config.MaintenanceIntervalMinutes) * time.Minute}
 	server := protocol.NewServer(&protocol.Implementation{Name: "alist-docs", Version: "1.0.0"}, nil)
 	protocol.AddTool(server, &protocol.Tool{Name: "docs_query", Description: "Recommended daily entry point: search results include path, section_id, snippet, and revision. Set include_context=true only when a concatenated text context is needed. Search covers titles, aliases, tags, section headings and body text with field weighting. Results report match_type (strict/partial) and literal matched_fields. Explicit match_mode=all requires every whitespace-separated searchable term as a phrase in a single searchable field of the same section and never falls back. Omitting match_mode tries all then any and reports partial matching. Other modes: any (broad recall; smart is a legacy alias), exact (phrase within heading or body), or path (relative document path). path_prefix filters relative document paths. If no results are found, follow recommended_next or call docs_list to discover documents. Use docs_read only when the returned snippet is insufficient."}, func(ctx context.Context, _ *protocol.CallToolRequest, in queryInput) (*protocol.CallToolResult, docs.QueryResult, error) {
-		r, e := svc.Query(in.Query, in.PathPrefix, in.MatchMode, in.Limit, in.BudgetChars)
+		r, e := svc.QueryContext(ctx, in.Query, in.PathPrefix, in.MatchMode, in.Limit, in.BudgetChars)
 		if !in.IncludeContext {
 			r.Context = ""
 		}
 		return success(), r, e
 	})
-	protocol.AddTool(server, &protocol.Tool{Name: "docs_context", Description: "Read a document or section and linked documents/backlinks. path accepts a relative .md path or unique frontmatter id. depth defaults to 1 (1-3), budget_chars defaults to 8000 (1-16000); at most 20 documents. Returns source paths, sections, revisions, explicit relations and truncation status."}, func(ctx context.Context, _ *protocol.CallToolRequest, in contextInput) (*protocol.CallToolResult, docs.RelatedContext, error) {
+	protocol.AddTool(server, &protocol.Tool{Name: "docs_context", Description: "Read a document or section and linked documents/backlinks. path accepts a relative .md path or unique frontmatter id. depth defaults to 1 (1-3), budget_chars uses the configured default (1-16000); at most 20 documents. Returns source paths, sections, revisions, explicit relations and truncation status."}, func(ctx context.Context, _ *protocol.CallToolRequest, in contextInput) (*protocol.CallToolResult, docs.RelatedContext, error) {
 		r, e := svc.RelatedContext(ctx, in.Path, in.SectionID, in.Depth, in.BudgetChars)
 		return success(), r, e
 	})
@@ -318,7 +386,10 @@ func newRuntime(config conf.MCPConfig) (*runtimeState, error) {
 		}
 		includeRevision := true
 		if in.Limit == 0 {
-			in.Limit = 4096
+			in.Limit = config.DefaultReadBytes
+			if in.Limit <= 0 {
+				in.Limit = conf.DefaultMCPConfig().DefaultReadBytes
+			}
 		}
 		if in.IncludeRevision != nil {
 			includeRevision = *in.IncludeRevision
@@ -335,7 +406,7 @@ func newRuntime(config conf.MCPConfig) (*runtimeState, error) {
 		}
 		return success(), documentOutput{Path: in.Path, Revision: r.Revision, Content: r.Content, Truncated: r.Truncated, NextOffset: r.NextOffset, NextCursor: r.NextCursor}, e
 	})
-	protocol.AddTool(server, &protocol.Tool{Name: "docs_edit", Description: "Edit one document with revision protection. kind=create creates a new path without a revision; kind=update, replace, append, insert_after, section_update, patch, delete, and move require expected_revision. append without section_id adds content at document end; with section_id it inserts after that section."}, func(ctx context.Context, _ *protocol.CallToolRequest, in editInput) (*protocol.CallToolResult, map[string]string, error) {
+	protocol.AddTool(server, &protocol.Tool{Name: "docs_edit", Description: "Edit one document with revision protection. kind=create creates a new path without a revision; kind=update, replace, append, insert_after, section_update, patch, delete, and move require expected_revision. append without section_id adds content at document end; with section_id it inserts after that section. A committed edit with index_error was saved; use the returned revision and repair the index instead of retrying the old revision."}, func(ctx context.Context, _ *protocol.CallToolRequest, in editInput) (*protocol.CallToolResult, map[string]string, error) {
 		var revision string
 		var err error
 		expected, expectedErr := requiredRevision(in.ExpectedRevision)
@@ -395,7 +466,23 @@ func newRuntime(config conf.MCPConfig) (*runtimeState, error) {
 		default:
 			err = fmt.Errorf("invalid edit kind %q: expected create, update, replace, append, insert_after, section_update, patch, delete, or move", in.Kind)
 		}
-		return success(), map[string]string{"revision": revision}, err
+		if err != nil && !errors.Is(err, docs.ErrIndexUpdate) {
+			return nil, nil, err
+		}
+		output := map[string]string{"revision": revision}
+		paths := []string{in.Path}
+		if in.Kind == "move" {
+			paths = append(paths, in.To)
+		}
+		state.rememberEdits(paths...)
+		if syncErr := refreshActive(ctx, config.DocsRoot, svc, paths...); syncErr != nil {
+			err = errors.Join(err, fmt.Errorf("active index refresh failed: %w", syncErr))
+		}
+		if err != nil {
+			output["index_error"] = err.Error()
+			log.Warnf("mcp document edit committed: path=%q kind=%q revision=%q: %v", in.Path, in.Kind, revision, err)
+		}
+		return success(), output, nil
 	})
 	if false { // retired low-level tools; replaced by docs_read and docs_edit
 		protocol.AddTool(server, &protocol.Tool{Name: "docs_append", Description: "Append text to a Markdown section"}, func(ctx context.Context, _ *protocol.CallToolRequest, in appendInput) (*protocol.CallToolResult, map[string]string, error) {
@@ -447,7 +534,7 @@ func newRuntime(config conf.MCPConfig) (*runtimeState, error) {
 		return success(), historyOutput{Items: r}, e
 	})
 	h := protocol.NewStreamableHTTPHandler(func(*http.Request) *protocol.Server { return server }, &protocol.StreamableHTTPOptions{JSONResponse: true})
-	state := &runtimeState{handler: auth(config, h), svc: svc, maintenanceStop: make(chan struct{})}
+	state.handler = auth(config, h)
 	state.startMaintenance()
 	return state, nil
 }

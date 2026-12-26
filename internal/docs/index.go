@@ -27,9 +27,25 @@ type SearchResult struct {
 	Modified      time.Time `json:"modified"`
 }
 type Index struct {
+	*sharedIndex
+	closeOnce sync.Once
+	closeErr  error
+}
+
+type sharedIndex struct {
 	mu    sync.Mutex
 	index bleve.Index
+	dir   string
+	refs  int
 }
+
+// Runtime reloads keep the old service alive until its requests finish.
+// Share the underlying writer rather than opening the same file lock twice.
+var indexPool = struct {
+	sync.Mutex
+	items map[string]*sharedIndex
+}{items: make(map[string]*sharedIndex)}
+
 type indexedDoc struct {
 	DocIDKey   string    `json:"doc_id_key"`
 	DocID      string    `json:"doc_id"`
@@ -56,6 +72,16 @@ func OpenIndex(dir string) (*Index, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("mcp index_dir is required")
 	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	indexPool.Lock()
+	defer indexPool.Unlock()
+	if shared := indexPool.items[dir]; shared != nil {
+		shared.refs++
+		return &Index{sharedIndex: shared}, nil
+	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0755); err != nil {
 		return nil, err
 	}
@@ -78,14 +104,33 @@ func OpenIndex(dir string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Index{index: idx}, nil
+	shared := &sharedIndex{index: idx, dir: dir, refs: 1}
+	indexPool.items[dir] = shared
+	return &Index{sharedIndex: shared}, nil
 }
-func (i *Index) Close() error { i.mu.Lock(); defer i.mu.Unlock(); return i.index.Close() }
-func (i *Index) Upsert(p, c, r string) error {
-	return i.UpsertAt(p, c, r, time.Now())
+func (i *Index) Close() error {
+	i.closeOnce.Do(func() {
+		indexPool.Lock()
+		defer indexPool.Unlock()
+		i.refs--
+		if i.refs == 0 {
+			i.mu.Lock()
+			defer i.mu.Unlock()
+			i.closeErr = i.index.Close()
+			delete(indexPool.items, i.dir)
+		}
+	})
+	return i.closeErr
 }
-func (i *Index) UpsertAt(p, c, r string, modified time.Time) error {
-	chunks := ChunkMarkdown(c, defaultChunkChars)
+func (i *Index) Upsert(p, c, r string, chunkChars ...int) error {
+	return i.UpsertAt(p, c, r, time.Now(), chunkChars...)
+}
+func (i *Index) UpsertAt(p, c, r string, modified time.Time, chunkChars ...int) error {
+	size := defaultChunkChars
+	if len(chunkChars) > 0 {
+		size = chunkChars[0]
+	}
+	chunks := ChunkMarkdown(c, size)
 	if len(chunks) > 0 {
 		chunks[0].links = markdownLinks(p, c)
 	}
@@ -153,14 +198,17 @@ func (i *Index) documentIDs(p string) ([]string, error) {
 	return ids, nil
 }
 func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error) {
+	return i.search(q, prefix, mode, limit, nil)
+}
+
+// accept runs without mu held because validating storage can update the index.
+func (i *Index) search(q, prefix, mode string, limit int, accept func(SearchResult) bool) ([]SearchResult, error) {
 	if limit < 1 {
 		limit = 5
 	}
 	if limit > 10 {
 		limit = 10
 	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
 	var query querypkg.Query
 	searchTerms := strings.Fields(strings.ToLower(q))
 	literalTerms := make([]string, 0)
@@ -210,7 +258,9 @@ func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error
 	out := []SearchResult{}
 	seen := map[string]struct{}{}
 	for len(out) < limit {
+		i.mu.Lock()
 		res, err := i.index.Search(req)
+		i.mu.Unlock()
 		if err != nil {
 			return nil, err
 		}
@@ -281,7 +331,10 @@ func (i *Index) Search(q, prefix, mode string, limit int) ([]SearchResult, error
 			case string:
 				modified, _ = time.Parse(time.RFC3339Nano, value)
 			}
-			out = append(out, SearchResult{MatchedFields: matchedFields, Path: p, SectionID: sectionID, Heading: heading, Start: int(start), End: int(end), Snippet: c, Score: h.Score, Revision: r, Modified: modified})
+			result := SearchResult{MatchedFields: matchedFields, Path: p, SectionID: sectionID, Heading: heading, Start: int(start), End: int(end), Snippet: c, Score: h.Score, Revision: r, Modified: modified}
+			if accept == nil || accept(result) {
+				out = append(out, result)
+			}
 		}
 
 		if len(out) >= limit || len(res.Hits) < req.Size {

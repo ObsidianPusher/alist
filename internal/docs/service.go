@@ -28,9 +28,13 @@ import (
 	"github.com/alist-org/alist/v3/internal/stream"
 	"github.com/alist-org/alist/v3/pkg/http_range"
 	"github.com/google/uuid"
+	"golang.org/x/sync/semaphore"
 )
 
 var ErrConflict = errors.New("document revision conflict")
+
+// ErrIndexUpdate means the requested storage edit committed, but indexing failed.
+var ErrIndexUpdate = errors.New("document edit saved but index update failed")
 
 type ConflictError struct{ ActualRevision string }
 
@@ -121,11 +125,22 @@ type BatchResult struct {
 }
 
 type Service struct {
-	config   conf.MCPConfig
-	index    *Index
-	statusMu sync.RWMutex
-	status   IndexStatus
+	config             conf.MCPConfig
+	index              *Index
+	statusMu           sync.RWMutex
+	status             IndexStatus
+	maintenancePending bool
+	maintenanceCancel  context.CancelFunc
+	maintenanceDone    chan struct{}
+	maintenanceWorkMu  sync.RWMutex
+	closed             bool
 }
+
+// Shared across service handles and runtime reloads in this process.
+var documentWriteMu = semaphore.NewWeighted(1)
+
+// Serialize full scans across runtime reloads, without locking normal requests.
+var maintenanceSlot = make(chan struct{}, 1)
 
 type canonicalDocument struct {
 	content    []byte
@@ -134,6 +149,10 @@ type canonicalDocument struct {
 }
 
 func New(config conf.MCPConfig) (*Service, error) {
+	config = config.WithDefaults()
+	if err := config.ValidateTuning(); err != nil {
+		return nil, err
+	}
 	if config.DocsRoot == "" {
 		return nil, fmt.Errorf("mcp docs_root is required")
 	}
@@ -144,6 +163,18 @@ func New(config conf.MCPConfig) (*Service, error) {
 	return &Service{config: config, index: idx}, nil
 }
 func (s *Service) Close() error {
+	s.statusMu.Lock()
+	s.closed = true
+	if s.maintenanceCancel != nil {
+		s.maintenanceCancel()
+	}
+	done := s.maintenanceDone
+	s.statusMu.Unlock()
+	if done != nil {
+		<-done
+	}
+	s.maintenanceWorkMu.Lock()
+	defer s.maintenanceWorkMu.Unlock()
 	if s.index == nil {
 		return nil
 	}
@@ -215,11 +246,20 @@ func (s *Service) Read(ctx context.Context, p string, offset, limit int64) (Read
 	return s.ReadWithRevision(ctx, p, offset, limit, true)
 }
 func (s *Service) ReadWithRevision(ctx context.Context, p string, offset, limit int64, includeRevision bool) (ReadResult, error) {
+	if err := documentWriteMu.Acquire(ctx, 1); err != nil {
+		return ReadResult{}, err
+	}
+	defer documentWriteMu.Release(1)
+	return s.readWithRevision(ctx, p, offset, limit, includeRevision)
+}
+
+// readWithRevision requires documentWriteMu because encoding normalization can write.
+func (s *Service) readWithRevision(ctx context.Context, p string, offset, limit int64, includeRevision bool) (ReadResult, error) {
 	full, err := s.fullPath(p)
 	if err != nil {
 		return ReadResult{}, err
 	}
-	doc, err := s.loadCanonical(ctx, p, full)
+	doc, err := s.loadCanonicalLocked(ctx, p, full)
 	if err != nil {
 		return ReadResult{}, err
 	}
@@ -276,6 +316,15 @@ func (s *Service) ReadWithCursor(ctx context.Context, p, cursor string, limit in
 }
 
 func (s *Service) loadCanonical(ctx context.Context, p, full string) (canonicalDocument, error) {
+	if err := documentWriteMu.Acquire(ctx, 1); err != nil {
+		return canonicalDocument{}, err
+	}
+	defer documentWriteMu.Release(1)
+	return s.loadCanonicalLocked(ctx, p, full)
+}
+
+// loadCanonicalLocked requires documentWriteMu.
+func (s *Service) loadCanonicalLocked(ctx context.Context, p, full string) (canonicalDocument, error) {
 	raw, _, truncated, err := s.readBytes(ctx, full, 0, 0)
 	if err != nil {
 		return canonicalDocument{}, err
@@ -288,12 +337,17 @@ func (s *Service) loadCanonical(ctx context.Context, p, full string) (canonicalD
 		return canonicalDocument{}, err
 	}
 	if changed {
+		if int64(len(content)) > s.config.MaxReadBytes {
+			return canonicalDocument{}, fmt.Errorf("normalized document exceeds maximum readable size")
+		}
+		if err := s.record(p, revision(raw), "normalize", raw); err != nil {
+			return canonicalDocument{}, err
+		}
 		file := &stream.FileStream{Obj: &model.Object{Name: path.Base(full), Size: int64(len(content))}, Reader: bytes.NewReader(content), Mimetype: "text/markdown"}
 		if err := fs.PutDirectly(ctx, path.Dir(full), file); err != nil {
 			return canonicalDocument{}, err
 		}
-		s.record(p, revision(raw), "normalize", raw)
-		if err := s.index.Upsert(p, string(content), revision(content)); err != nil {
+		if err := s.index.Upsert(p, string(content), revision(content), s.config.ChunkChars); err != nil {
 			return canonicalDocument{}, err
 		}
 	}
@@ -324,7 +378,47 @@ func paginateUTF8(content []byte, offset, limit, max int64) ([]byte, int64, bool
 	return content[offset:end], end, end < int64(len(content)), nil
 }
 
+// RefreshIndex synchronizes only the supplied document paths with storage.
+// It is used when an in-flight request edits through a retired index layout.
+func (s *Service) RefreshIndex(ctx context.Context, paths ...string) error {
+	s.maintenanceWorkMu.RLock()
+	defer s.maintenanceWorkMu.RUnlock()
+	s.statusMu.RLock()
+	closed := s.closed
+	s.statusMu.RUnlock()
+	if closed {
+		return fmt.Errorf("document service is closed")
+	}
+	if err := documentWriteMu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer documentWriteMu.Release(1)
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		full, err := s.fullPath(p)
+		if err != nil {
+			return err
+		}
+		read, err := s.loadCanonicalLocked(ctx, p, full)
+		if errs.IsObjectNotFound(err) {
+			err = s.index.Delete(p)
+		} else if err == nil {
+			err = s.index.Upsert(p, string(read.content), revision(read.content), s.config.ChunkChars)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Service) Update(ctx context.Context, p, content string, expected *string) (string, error) {
+	if err := documentWriteMu.Acquire(ctx, 1); err != nil {
+		return "", err
+	}
+	defer documentWriteMu.Release(1)
 	full, err := s.fullPath(p)
 	if err != nil {
 		return "", err
@@ -339,7 +433,7 @@ func (s *Service) Update(ctx context.Context, p, content string, expected *strin
 	content = string(canonical)
 	var before []byte
 	exists := false
-	old, err := s.Read(ctx, p, 0, 0)
+	old, err := s.readWithRevision(ctx, p, 0, 0, true)
 	if err == nil {
 		exists = true
 		before = []byte(old.Content)
@@ -351,18 +445,19 @@ func (s *Service) Update(ctx context.Context, p, content string, expected *strin
 	} else if expected != nil {
 		return "", &ConflictError{}
 	}
+	if exists {
+		// Persist the captured revision before replacing the only stored copy.
+		if err := s.record(p, old.Revision, "update", before); err != nil {
+			return "", err
+		}
+	}
 	file := &stream.FileStream{Obj: &model.Object{Name: path.Base(full), Size: int64(len(content))}, Reader: strings.NewReader(content), Mimetype: "text/plain"}
 	if err := fs.PutDirectly(ctx, path.Dir(full), file); err != nil {
 		return "", err
 	}
 	next := revision([]byte(content))
-	if exists {
-		// History snapshots are addressed by the revision of the captured content,
-		// not the revision written by this update.
-		s.record(p, old.Revision, "update", before)
-	}
-	if err := s.index.Upsert(p, content, next); err != nil {
-		return next, err
+	if err := s.index.Upsert(p, content, next, s.config.ChunkChars); err != nil {
+		return next, fmt.Errorf("%w: %w", ErrIndexUpdate, err)
 	}
 	return next, nil
 }
@@ -390,7 +485,7 @@ func (s *Service) Outline(ctx context.Context, p string) (OutlineResult, error) 
 	if err != nil {
 		return OutlineResult{}, err
 	}
-	chunks := ChunkMarkdown(read.Content, defaultChunkChars)
+	chunks := ChunkMarkdown(read.Content, s.config.ChunkChars)
 	sections := make([]OutlineSection, 0, len(chunks))
 	for _, chunk := range chunks {
 		sections = append(sections, OutlineSection{ID: chunk.ID, Heading: chunk.Heading, Ordinal: chunk.Ordinal, Chars: len([]rune(chunk.Content))})
@@ -412,7 +507,7 @@ func (s *Service) Append(ctx context.Context, p, sectionID, content, expected st
 		}
 		return s.Update(ctx, p, current.Content+separator+content, &expected)
 	}
-	for _, chunk := range ChunkMarkdown(current.Content, defaultChunkChars) {
+	for _, chunk := range ChunkMarkdown(current.Content, s.config.ChunkChars) {
 		if chunk.ID == sectionID {
 			next := current.Content[:chunk.End] + "\n" + content + current.Content[chunk.End:]
 			return s.Update(ctx, p, next, &expected)
@@ -446,14 +541,14 @@ func (s *Service) UpdateSection(ctx context.Context, p, sectionID, content, expe
 	if current.Revision != expected {
 		return "", &ConflictError{ActualRevision: current.Revision}
 	}
-	for _, chunk := range ChunkMarkdown(current.Content, defaultChunkChars) {
+	for _, chunk := range ChunkMarkdown(current.Content, s.config.ChunkChars) {
 		if chunk.ID != sectionID {
 			continue
 		}
 		next := current.Content[:chunk.Start] + content + current.Content[chunk.End:]
 		return s.Update(ctx, p, next, &expected)
 	}
-	return "", fmt.Errorf("document section not found")
+	return "", fmt.Errorf("document_section_not_found: section %q not found in current layout; refresh section_id with docs_read outline", sectionID)
 }
 
 // Patch applies a restricted unified diff to one Markdown document. File header
@@ -474,13 +569,18 @@ func (s *Service) Patch(ctx context.Context, p, patch, expected string) (string,
 }
 
 var insertionHunk = regexp.MustCompile(`^@@ -[0-9]+,0 \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$`)
-var numberedHunk = regexp.MustCompile(`^@@ -[0-9]+(?:,[0-9]+)? \+[0-9]+(?:,[0-9]+)? @@(?: .*)?$`)
+var numberedHunk = regexp.MustCompile(`^@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: .*)?$`)
 
 func applyUnifiedPatch(content, patch string) (string, error) {
 	var oldLines, newLines []string
 	insertLine, insertCount := -1, -1
 	numbered := false
+	oldCount, newCount := -1, -1
+	inHunk := false
 	apply := func() error {
+		if numbered && (len(oldLines) != oldCount || len(newLines) != newCount) {
+			return fmt.Errorf("patch hunk line counts do not match header")
+		}
 		if len(oldLines) == 0 {
 			if len(newLines) == 0 && insertCount <= 0 {
 				return nil
@@ -504,13 +604,15 @@ func applyUnifiedPatch(content, patch string) (string, error) {
 			return nil
 		}
 		old, next := strings.Join(oldLines, "\n"), strings.Join(newLines, "\n")
-		if numbered && len(newLines) == 0 && strings.Contains(content, old+"\n") {
-			old += "\n"
+		matches := regexp.MustCompile("(?m)^"+regexp.QuoteMeta(old)+"$").FindAllStringIndex(content, 2)
+		if len(matches) != 1 {
+			return fmt.Errorf("patch hunk must match exactly once on complete lines")
 		}
-		if strings.Count(content, old) != 1 {
-			return fmt.Errorf("patch hunk must match exactly once")
+		start, end := matches[0][0], matches[0][1]
+		if numbered && len(newLines) == 0 && end < len(content) && content[end] == '\n' {
+			end++
 		}
-		content = strings.Replace(content, old, next, 1)
+		content = content[:start] + next + content[end:]
 		oldLines, newLines = nil, nil
 		return nil
 	}
@@ -519,8 +621,26 @@ func applyUnifiedPatch(content, patch string) (string, error) {
 			if err := apply(); err != nil {
 				return "", err
 			}
+			inHunk = true
 			insertLine, insertCount = -1, -1
 			numbered = numberedHunk.MatchString(line)
+			if match := numberedHunk.FindStringSubmatch(line); match != nil {
+				oldCount, newCount = 1, 1
+				for i, count := range match[1:] {
+					if count == "" {
+						continue
+					}
+					n, err := strconv.Atoi(count)
+					if err != nil {
+						return "", fmt.Errorf("invalid patch hunk count")
+					}
+					if i == 0 {
+						oldCount = n
+					} else {
+						newCount = n
+					}
+				}
+			}
 			if match := insertionHunk.FindStringSubmatch(line); match != nil {
 				number, err := strconv.Atoi(match[1])
 				if err != nil || number < 1 {
@@ -536,7 +656,7 @@ func applyUnifiedPatch(content, patch string) (string, error) {
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") || line == "" {
+		if line == "" || !inHunk && (strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++")) {
 			continue
 		}
 		switch line[0] {
@@ -557,7 +677,11 @@ func applyUnifiedPatch(content, patch string) (string, error) {
 	return content, nil
 }
 func (s *Service) Delete(ctx context.Context, p string, expected string) error {
-	old, err := s.Read(ctx, p, 0, 0)
+	if err := documentWriteMu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer documentWriteMu.Release(1)
+	old, err := s.readWithRevision(ctx, p, 0, 0, true)
 	if err != nil {
 		return err
 	}
@@ -565,14 +689,23 @@ func (s *Service) Delete(ctx context.Context, p string, expected string) error {
 		return &ConflictError{ActualRevision: old.Revision}
 	}
 	full, _ := s.fullPath(p)
+	if err := s.record(p, old.Revision, "delete", []byte(old.Content)); err != nil {
+		return err
+	}
 	if err = fs.Remove(ctx, full); err != nil {
 		return err
 	}
-	s.record(p, old.Revision, "delete", []byte(old.Content))
-	return s.index.Delete(p)
+	if err := s.index.Delete(p); err != nil {
+		return fmt.Errorf("%w: %w", ErrIndexUpdate, err)
+	}
+	return nil
 }
 func (s *Service) Move(ctx context.Context, from, to, expected string) error {
-	old, err := s.Read(ctx, from, 0, 0)
+	if err := documentWriteMu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer documentWriteMu.Release(1)
+	old, err := s.readWithRevision(ctx, from, 0, 0, true)
 	if err != nil {
 		return err
 	}
@@ -610,18 +743,28 @@ func (s *Service) Move(ctx context.Context, from, to, expected string) error {
 			return err
 		}
 	}
-	_ = s.index.Delete(from)
-	return s.index.Upsert(to, old.Content, old.Revision)
+	if err := errors.Join(s.index.Delete(from), s.index.Upsert(to, old.Content, old.Revision, s.config.ChunkChars)); err != nil {
+		return fmt.Errorf("%w: %w", ErrIndexUpdate, err)
+	}
+	return nil
 }
-func (s *Service) record(p, rev, action string, before []byte) {
+func (s *Service) record(p, rev, action string, before []byte) error {
+	full, err := s.fullPath(p)
+	if err != nil {
+		return err
+	}
 	var b bytes.Buffer
 	w := gzip.NewWriter(&b)
 	_, _ = w.Write(before)
 	_ = w.Close()
-	_ = db.CreateDocsHistory(&model.DocsHistory{Path: p, Revision: rev, Action: action, Snapshot: b.Bytes()}, s.config.HistoryLimit)
+	return db.CreateDocsHistory(&model.DocsHistory{Path: full, Revision: rev, Action: action, Snapshot: b.Bytes()}, s.config.HistoryLimit)
 }
 func (s *Service) History(p, rev string, includeContent bool) ([]HistoryResult, error) {
-	items, err := db.ListDocsHistory(p)
+	full, err := s.fullPath(p)
+	if err != nil {
+		return nil, err
+	}
+	items, err := db.ListDocsHistory(full)
 	if err != nil {
 		return nil, err
 	}
@@ -717,6 +860,10 @@ func (s *Service) Search(query, prefix string, limit int) ([]SearchResult, error
 	return s.SearchMode(query, prefix, "smart", limit)
 }
 func (s *Service) SearchMode(query, prefix, mode string, limit int) ([]SearchResult, error) {
+	return s.searchMode(query, prefix, mode, limit, nil)
+}
+
+func (s *Service) searchMode(query, prefix, mode string, limit int, accept func(SearchResult) bool) ([]SearchResult, error) {
 	if mode == "" {
 		mode = "all"
 	}
@@ -726,34 +873,42 @@ func (s *Service) SearchMode(query, prefix, mode string, limit int) ([]SearchRes
 	if mode != "all" && mode != "any" && mode != "exact" && mode != "path" {
 		return nil, fmt.Errorf("invalid match_mode %q: expected one of all, any, exact, path", mode)
 	}
-	return s.index.Search(query, prefix, mode, limit)
+	if limit < 1 {
+		limit = s.config.DefaultSearchLimit
+	}
+	return s.index.search(query, prefix, mode, limit, accept)
 }
 func (s *Service) Query(query, prefix, mode string, limit, budget int) (QueryResult, error) {
-	if budget <= 0 || budget > 4000 {
-		budget = 1600
+	return s.QueryContext(context.Background(), query, prefix, mode, limit, budget)
+}
+
+func (s *Service) QueryContext(ctx context.Context, query, prefix, mode string, limit, budget int) (QueryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return QueryResult{}, err
 	}
-	results, err := s.SearchMode(query, prefix, mode, limit)
+	if budget <= 0 || budget > 4000 {
+		budget = s.config.QueryBudgetChars
+	}
+	validateLiveResult := func(result SearchResult) bool {
+		current, err := s.Read(ctx, result.Path, 0, 0)
+		return err == nil && current.Revision == result.Revision
+	}
+	results, err := s.searchMode(query, prefix, mode, limit, validateLiveResult)
+	if ctx.Err() != nil {
+		return QueryResult{}, ctx.Err()
+	}
 	if err != nil {
 		return QueryResult{}, err
 	}
-	validateLiveResults := func(results []SearchResult) []SearchResult {
-		live := make([]SearchResult, 0, len(results))
-		for _, result := range results {
-			current, readErr := s.Read(context.Background(), result.Path, 0, 0)
-			if readErr == nil && current.Revision == result.Revision {
-				live = append(live, result)
-			}
-		}
-		return live
-	}
-	results = validateLiveResults(results)
 	fellBackToAny := false
 	if len(results) == 0 && mode == "" {
-		results, err = s.SearchMode(query, prefix, "any", limit)
+		results, err = s.searchMode(query, prefix, "any", limit, validateLiveResult)
+		if ctx.Err() != nil {
+			return QueryResult{}, ctx.Err()
+		}
 		if err != nil {
 			return QueryResult{}, err
 		}
-		results = validateLiveResults(results)
 		fellBackToAny = len(results) > 0
 	}
 	for n := range results {
@@ -764,6 +919,12 @@ func (s *Service) Query(query, prefix, mode string, limit, budget int) (QueryRes
 	}
 	parts, used := make([]string, 0, len(results)), 0
 	for _, result := range results {
+		if len(parts) > 0 {
+			used += 2
+		} // Include the joining newlines in the budget.
+		if used >= budget {
+			break
+		}
 		part := result.Path + "#" + result.SectionID + "\n" + result.Snippet
 		r := []rune(part)
 		if used+len(r) > budget {
@@ -791,7 +952,7 @@ func (s *Service) Query(query, prefix, mode string, limit, budget int) (QueryRes
 }
 func (s *Service) Context(query, prefix string, budget int) (ContextResult, error) {
 	if budget <= 0 {
-		budget = 1600
+		budget = s.config.QueryBudgetChars
 	}
 	if budget > 4000 {
 		budget = 4000
@@ -828,7 +989,7 @@ func (s *Service) ReadSection(ctx context.Context, p, sectionID string, adjacent
 	if err != nil {
 		return SectionResult{}, err
 	}
-	chunks := ChunkMarkdown(read.Content, defaultChunkChars)
+	chunks := ChunkMarkdown(read.Content, s.config.ChunkChars)
 	for i, chunk := range chunks {
 		if chunk.ID != sectionID {
 			continue
@@ -852,36 +1013,48 @@ func (s *Service) Status() IndexStatus {
 }
 func (s *Service) RebuildAsync(ctx context.Context) (string, error) {
 	s.statusMu.Lock()
+	if s.closed {
+		s.statusMu.Unlock()
+		return "", fmt.Errorf("document service is closed")
+	}
 	if s.status.Running {
+		s.maintenancePending = true
 		generation := s.status.Generation
 		s.statusMu.Unlock()
 		return generation, nil
 	}
 	generation := uuid.NewString()
 	s.status = IndexStatus{Generation: generation, Running: true}
+	ctx, cancel := context.WithCancel(ctx)
+	s.maintenanceCancel = cancel
+	done := make(chan struct{})
+	s.maintenanceDone = done
 	s.statusMu.Unlock()
 	go func() {
-		maintenance, err := s.rebuild(ctx)
-		listed, listErr := s.List(context.Background(), "", "", 100000)
-		status := IndexStatus{Generation: generation, Documents: len(listed.Items), Scanned: maintenance.scanned, Normalized: maintenance.normalized, Failed: maintenance.failed}
-		if err == nil && listErr == nil {
-			status.LastSuccess = time.Now()
-			for _, item := range listed.Items {
-				read, readErr := s.Read(context.Background(), item.Path, 0, 0)
-				if readErr != nil {
-					status.Failed++
-					continue
-				}
-				status.Chunks += len(ChunkMarkdown(read.Content, defaultChunkChars))
-			}
-		} else {
-			if status.Failed == 0 {
+		defer cancel()
+		for {
+			maintenance, err := s.rebuild(ctx)
+			status := IndexStatus{Generation: generation, Documents: maintenance.documents, Chunks: maintenance.chunks, Scanned: maintenance.scanned, Normalized: maintenance.normalized, Failed: maintenance.failed}
+			if err == nil && status.Failed == 0 {
+				status.LastSuccess = time.Now()
+			} else if status.Failed == 0 {
 				status.Failed = 1
 			}
+			s.statusMu.Lock()
+			again := s.maintenancePending && !s.closed && ctx.Err() == nil
+			s.maintenancePending = false
+			status.Running = again
+			s.status = status
+			if !again {
+				s.maintenanceCancel = nil
+				s.maintenanceDone = nil
+				close(done)
+			}
+			s.statusMu.Unlock()
+			if !again {
+				return
+			}
 		}
-		s.statusMu.Lock()
-		s.status = status
-		s.statusMu.Unlock()
 	}()
 	return generation, nil
 }
@@ -947,6 +1120,8 @@ func (s *Service) List(ctx context.Context, prefix, cursor string, limit int) (L
 // than the configured read limit are intentionally skipped: they cannot be read
 // through docs_read either, so indexing them would create inconsistent behavior.
 type maintenanceStats struct {
+	documents  int
+	chunks     int
 	scanned    int
 	normalized int
 	failed     int
@@ -959,13 +1134,33 @@ func (s *Service) Rebuild(ctx context.Context) error {
 
 func (s *Service) rebuild(ctx context.Context) (maintenanceStats, error) {
 	var stats maintenanceStats
+	select {
+	case maintenanceSlot <- struct{}{}:
+		defer func() { <-maintenanceSlot }()
+	case <-ctx.Done():
+		return stats, ctx.Err()
+	}
+	s.maintenanceWorkMu.RLock()
+	defer s.maintenanceWorkMu.RUnlock()
+	s.statusMu.RLock()
+	closed := s.closed
+	s.statusMu.RUnlock()
+	if closed {
+		return stats, fmt.Errorf("document service is closed")
+	}
 	var walk func(string) error
 	walk = func(full string) error {
-		objs, err := fs.List(ctx, full, &fs.ListArgs{NoLog: true})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		objs, err := fs.List(ctx, full, &fs.ListArgs{NoLog: true, Refresh: true})
 		if err != nil {
 			return err
 		}
 		for _, obj := range objs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			child := path.Join(full, obj.GetName())
 			if obj.IsDir() {
 				if err := walk(child); err != nil {
@@ -978,17 +1173,25 @@ func (s *Service) rebuild(ctx context.Context) (maintenanceStats, error) {
 				continue
 			}
 			stats.scanned++
-			read, err := s.loadCanonical(ctx, rel, child)
+			if err := documentWriteMu.Acquire(ctx, 1); err != nil {
+				return err
+			}
+			read, err := s.loadCanonicalLocked(ctx, rel, child)
 			if err != nil {
+				documentWriteMu.Release(1)
 				stats.failed++
 				continue
 			}
 			if read.normalized {
 				stats.normalized++
 			}
-			if err := s.index.UpsertAt(rel, string(read.content), revision(read.content), obj.ModTime()); err != nil {
+			err = s.index.UpsertAt(rel, string(read.content), revision(read.content), obj.ModTime(), s.config.ChunkChars)
+			documentWriteMu.Release(1)
+			if err != nil {
 				return err
 			}
+			stats.documents++
+			stats.chunks += len(ChunkMarkdown(string(read.content), s.config.ChunkChars))
 		}
 		return nil
 	}

@@ -2,12 +2,62 @@ package docs
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestIndexHandlesShareDirectoryUntilLastClose(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "index")
+	first, err := OpenIndex(dir)
+	require.NoError(t, err)
+	firstOpen := true
+	t.Cleanup(func() {
+		if firstOpen {
+			require.NoError(t, first.Close())
+		}
+	})
+	type result struct {
+		index *Index
+		err   error
+	}
+	opened := make(chan result, 1)
+	go func() {
+		idx, err := OpenIndex(filepath.Join(dir, "."))
+		opened <- result{idx, err}
+	}()
+	var second *Index
+	select {
+	case r := <-opened:
+		require.NoError(t, r.err)
+		second = r.index
+	case <-time.After(2 * time.Second):
+		// Release the file lock so the failed test does not leak a blocked opener.
+		require.NoError(t, first.Close())
+		firstOpen = false
+		r := <-opened
+		if r.index != nil {
+			require.NoError(t, r.index.Close())
+		}
+		t.Fatal("opening a second handle to the active index blocked")
+	}
+	require.NoError(t, first.Upsert("doc.md", "needle", "v1"))
+	require.NoError(t, first.Close())
+	firstOpen = false
+	hits, err := second.Search("needle", "", "all", 1)
+	require.NoError(t, err)
+	require.Len(t, hits, 1, "closing the retired runtime must keep the replacement's index open")
+	require.NoError(t, second.Close())
+	reopened, err := OpenIndex(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	hits, err = reopened.Search("needle", "", "all", 1)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+}
 
 func TestIndexSearchFindsHeadingOnlyTerms(t *testing.T) {
 	dir := t.TempDir()

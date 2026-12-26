@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"errors"
 	"github.com/alist-org/alist/v3/internal/conf"
 	"github.com/alist-org/alist/v3/internal/model"
 	"github.com/alist-org/alist/v3/internal/stream"
@@ -12,10 +13,50 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestFailedOverwritePreservesOriginal(t *testing.T) {
+	for _, failure := range []error{context.Canceled, context.DeadlineExceeded, io.ErrUnexpectedEOF} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			dir := t.TempDir()
+			destination := filepath.Join(dir, "document.md")
+			require.NoError(t, os.WriteFile(destination, []byte("original"), 0o640))
+			file := &stream.FileStream{
+				Obj:    &model.Object{Name: "document.md", Size: 20},
+				Reader: io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(failure)),
+			}
+			err := (&Local{}).Put(context.Background(), &model.Object{Path: dir, IsFolder: true}, file, func(float64) {})
+			require.True(t, errors.Is(err, failure), "%v", err)
+			content, err := os.ReadFile(destination)
+			require.NoError(t, err)
+			require.Equal(t, "original", string(content))
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Len(t, entries, 1, "failed writes must remove temporary files")
+		})
+	}
+}
+
+func TestOverwritePreservesPermissions(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "document.md")
+	require.NoError(t, os.WriteFile(destination, []byte("original"), 0o640))
+	file := &stream.FileStream{Obj: &model.Object{Name: "document.md", Size: 3}, Reader: strings.NewReader("new")}
+	require.NoError(t, (&Local{}).Put(context.Background(), &model.Object{Path: dir, IsFolder: true}, file, func(float64) {}))
+	content, err := os.ReadFile(destination)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(content))
+	info, err := os.Stat(destination)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+}
 
 func TestBackendPathResolvesToRootPath(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "storage-root")

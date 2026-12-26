@@ -235,7 +235,7 @@ func TestOutlineAndAppendAvoidFullDocumentEdits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Guide", outline.Sections[0].Heading)
 	require.Equal(t, len("intro"), outline.Sections[0].Chars)
-	_, err = svc.Append(context.Background(), "README.md", "section-1", "more", outline.Revision)
+	_, err = svc.Append(context.Background(), "README.md", outline.Sections[0].ID, "more", outline.Revision)
 	require.NoError(t, err)
 }
 

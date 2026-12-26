@@ -220,8 +220,14 @@ func InitialSettings() []model.SettingItem {
 		{Key: conf.MCPDocsRoot, Value: "", Type: conf.TypeString, Group: model.MCP, Flag: model.PRIVATE},
 		{Key: conf.MCPTokenHash, Value: "", Type: conf.TypeString, Group: model.MCP, Flag: model.PRIVATE},
 		{Key: conf.MCPMaxReadBytes, Value: "1048576", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
+		{Key: conf.MCPDefaultReadBytes, Value: "4096", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
 		{Key: conf.MCPMaxWriteBytes, Value: "1048576", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
 		{Key: conf.MCPHistoryLimit, Value: "50", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
+		{Key: conf.MCPContextBudgetChars, Value: "8000", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
+		{Key: conf.MCPQueryBudgetChars, Value: "1600", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
+		{Key: conf.MCPChunkChars, Value: "1200", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
+		{Key: conf.MCPDefaultSearchLimit, Value: "5", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
+		{Key: conf.MCPMaintenanceIntervalMinutes, Value: "60", Type: conf.TypeNumber, Group: model.MCP, Flag: model.PRIVATE},
 	}
 	if flags.Dev {
 		initialSettingItems = append(initialSettingItems, []model.SettingItem{

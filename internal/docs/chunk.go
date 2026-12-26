@@ -35,14 +35,18 @@ func ChunkMarkdown(content string, maxChars int) []Chunk {
 	fenceSize := 0
 	paragraphStart := 0
 	flush := func() {
-		text := strings.TrimSpace(strings.Join(paragraph, "\n"))
+		source := strings.Join(paragraph, "\n")
+		text := strings.TrimSpace(source)
 		if text == "" {
 			paragraph = nil
 			return
 		}
 		start := paragraphStart
 		for _, part := range splitChunk(text, maxChars) {
-			chunks = append(chunks, Chunk{metadata: meta, ID: fmt.Sprintf("section-%d", len(chunks)+1), Heading: section, Ordinal: len(chunks), Start: start, End: start + len(part), Content: part})
+			skipped := strings.Index(source, part)
+			start += skipped
+			chunks = append(chunks, Chunk{metadata: meta, ID: fmt.Sprintf("section-%d-%d", len(chunks)+1, maxChars), Heading: section, Ordinal: len(chunks), Start: start, End: start + len(part), Content: part})
+			source = source[skipped+len(part):]
 			start += len(part)
 		}
 		paragraph = nil
@@ -85,7 +89,7 @@ func ChunkMarkdown(content string, maxChars int) []Chunk {
 	}
 	flush()
 	if len(chunks) == 0 {
-		chunks = append(chunks, Chunk{metadata: meta, ID: "section-1", Heading: section, Start: len(content), End: len(content)})
+		chunks = append(chunks, Chunk{metadata: meta, ID: fmt.Sprintf("section-1-%d", maxChars), Heading: section, Start: len(content), End: len(content)})
 	}
 	return chunks
 }

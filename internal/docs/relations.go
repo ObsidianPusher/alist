@@ -140,7 +140,7 @@ func (s *Service) RelatedContext(ctx context.Context, p, sectionID string, depth
 		return out, fmt.Errorf("depth must be between 1 and 3")
 	}
 	if budget == 0 {
-		budget = 8000
+		budget = s.config.ContextBudgetChars
 	}
 	if budget < 1 || budget > 16000 {
 		return out, fmt.Errorf("budget_chars must be between 1 and 16000")
@@ -200,7 +200,7 @@ func (s *Service) RelatedContext(ctx context.Context, p, sectionID string, depth
 			}
 			continue
 		}
-		chunks := ChunkMarkdown(read.Content, defaultChunkChars)
+		chunks := ChunkMarkdown(read.Content, s.config.ChunkChars)
 		if n.depth == 0 && sectionID != "" {
 			selected := []Chunk{}
 			for _, c := range chunks {

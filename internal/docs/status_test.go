@@ -15,7 +15,7 @@ import (
 
 func TestReadSectionReturnsRequestedChunkAndNeighbor(t *testing.T) {
 	svc := setupListService(t)
-	result, err := svc.ReadSection(context.Background(), "guides/intro.md", "section-1", 1)
+	result, err := svc.ReadSection(context.Background(), "guides/intro.md", "section-1-1200", 1)
 	require.NoError(t, err)
 	require.Equal(t, "guides/intro.md", result.Path)
 	require.Len(t, result.Chunks, 1)
@@ -58,7 +58,7 @@ func TestUpdateSectionReplacesOnlySelectedMarkdownChunk(t *testing.T) {
 	require.NoError(t, err)
 	read, err := svc.Read(context.Background(), "README.md", 0, 0)
 	require.NoError(t, err)
-	_, err = svc.UpdateSection(context.Background(), "README.md", "section-2", "changed", read.Revision)
+	_, err = svc.UpdateSection(context.Background(), "README.md", "section-2-1200", "changed", read.Revision)
 	require.NoError(t, err)
 	updated, err := svc.Read(context.Background(), "README.md", 0, 0)
 	require.NoError(t, err)
